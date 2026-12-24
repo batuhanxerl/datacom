@@ -7,6 +7,8 @@ Group project for EHB415E Data Communications, Istanbul Technical University.
 One 5G base station serves two kinds of users on the same spectrum: **eMBB** (high throughput, tolerates delay) and **URLLC** (small packets that must arrive quickly). Proportional Fair (PF) scheduling lets URLLC queues build up; a QoS-aware scheduler protects URLLC but costs a lot of eMBB throughput. We wrote a scheduler that runs PF by default and puts a URLLC user first only when that user falls behind, and compared it with Round Robin (RR), PF and QoS in ns-3 with 5G-LENA.
 
 - Paper: [paper/main.pdf](paper/main.pdf)
+- Install everything from scratch: [docs/SETUP.md](docs/SETUP.md)
+- Continue the work: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (code structure, pitfalls, what we tried, open questions)
 
 ## The rule
 
@@ -56,6 +58,7 @@ Compared seed by seed, Adaptive carries a median of 46 % (B) and 44 % (C) more e
 |---|---|
 | `scratch/embb-urllc-kpi/` | scenario, adaptive scheduler, run and analysis scripts (same path as in the ns-3 tree) |
 | `scratch/embb-urllc-kpi/ml/` | side experiment: choosing (H, W) from the traffic context |
+| `docs/` | setup guide and development notes |
 | `patches/` | small fix for the 5G-LENA QoS scheduler |
 | `results/` | summary tables, per-run KPIs and figures |
 | `paper/` | paper source and PDF |
@@ -70,7 +73,7 @@ Compared seed by seed, Adaptive carries a median of 46 % (B) and 44 % (C) more e
 | `results/poisson` | random (Poisson) URLLC arrivals | `run_poisson.sh` | `analyze_poisson.py` |
 | `results/highload` | URLLC at 32 and 40 Mbit/s | `run_highload.sh` | `analyze_points.py` |
 | `results/hard` | 250 m cell with shadowing | `run_hardchannel.sh` | `analyze_points.py` |
-| `results/trace` | transport-block traces | scenario option `--tbTraceFile` | `analyze_trace.py` |
+| `results/trace` | transport-block traces | `run_trace.sh` | `analyze_trace.py` |
 | `results/fairness` | eMBB fairness | – | `analyze_fairness.py` |
 | `results/ml` | (H, W) grid; gain ≤ 1.5 % at moderate load, so the fixed values stay | `ml/run_phase2.sh` | `ml/analyze_ml_grid.py`, `ml/fit_eval.py` |
 
@@ -78,7 +81,7 @@ Scenarios: **A** raises the eMBB load with URLLC fixed, **B** raises the URLLC l
 
 ## Running it
 
-Needs **ns-3.48** with **5G-LENA (`nr`) v5.1** in `contrib/nr`, plus Python 3 with `pandas` and `matplotlib`. We used Ubuntu 24.04 under WSL2.
+Needs **ns-3.48** with **5G-LENA (`nr`) v5.1** in `contrib/nr`, plus Python 3 with `pandas` and `matplotlib`. We used Ubuntu 24.04 under WSL2. Starting from nothing? Follow [docs/SETUP.md](docs/SETUP.md). With both already installed:
 
 ```bash
 # from the ns-3 root; REPO is the path of this repository
@@ -87,7 +90,7 @@ git -C contrib/nr apply $REPO/patches/nr-v5.1-qos-zero-weight.patch
 ./ns3 configure && ./ns3 build embb-urllc-kpi
 
 # one run, prints one line per user
-./ns3 run "embb-urllc-kpi --scheduler=Adaptive --adaptHigh=1000 --adaptWait=3 --urllcIntervalMs=0.125 --embbRateMbps=9 --seed=1"
+./ns3 run "embb-urllc-kpi --scheduler=Adaptive --adaptHigh=1000 --adaptWait=3 --simTime=4.0 --urllcIntervalMs=0.125 --embbRateMbps=9 --seed=1"
 ```
 
 Schedulers are `RR`, `PF`, `Qos` and `Adaptive`; `--PrintHelp` lists all options.
