@@ -1,0 +1,11 @@
+# simulation output written in the ns-3 root
+results_*/
+__pycache__/
+*.pyc
+# LaTeX
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.synctex.gz

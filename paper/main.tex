@@ -1,0 +1,494 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{iftex}
+\ifXeTeX % local build with tectonic: use Times like pdflatex/Overleaf
+  \usepackage{fontspec}
+  \setmainfont{texgyretermes}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\fi
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{siunitx}
+\usepackage[hidelinks]{hyperref}
+\sisetup{detect-all}
+
+\graphicspath{{figs/}}
+
+\begin{document}
+
+\title{Traffic-Adaptive QoS Scheduling for eMBB and URLLC in 5G NR}
+
+\author{
+\IEEEauthorblockN{\begin{tabular}{@{}c@{\hspace{1.6em}}c@{\hspace{1.6em}}c@{\hspace{1.6em}}c@{}}
+Batuhan \"Ozderli & Onuralp Turgut & Yusuf Baha G\"uler & Yusuf Bu\u{g}ra \c{C}ift\c{c}i
+\end{tabular}}
+\IEEEauthorblockA{EHB415E Data Communications\\
+Istanbul Technical University, Istanbul, T\"urkiye}
+}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+When enhanced Mobile Broadband (eMBB) and Ultra-Reliable Low-Latency Communication (URLLC) users share a 5G NR cell, standard schedulers trade one against the other: Proportional Fair (PF) favors users with good channels but lets URLLC queues build up, while a QoS-aware scheduler protects URLLC at a large eMBB cost. We propose a traffic-adaptive scheduler that runs PF by default and serves a URLLC user first only when its delay-critical queue exceeds 1000\,B or has not shrunk for 3 slots (0.75\,ms). We compare it with Round Robin, PF and QoS in ns-3.48 with 5G-LENA v5.1, in cells of 10 and 20 users. At 25.6\,Mbit/s of URLLC traffic (already an overload), the worst-user 99th-percentile delay of the adaptive scheduler is similar to that of QoS (3.2 against 3.6\,ms; PF: 24.2\,ms), with no URLLC loss, and it delivers a paired median of 46\,\% more eMBB throughput than QoS (more in all five seeds) and about as much as PF; at lower loads the gain over QoS is 2--30\,\%. QoS delivers more URLLC packets within 2\,ms at intermediate loads. Held-out seeds confirm the results; with Poisson arrivals the gain over QoS shrinks to 25--30\,\%. Transport-block traces suggest that the gain comes largely from fewer, larger URLLC transport blocks and hence fewer HARQ retransmissions. Under heavier overload the rule turns into strict priority, and with poor channels eMBB can be starved. No scheduler reaches the 1\,ms URLLC target (worst-user p99 $\ge$\,2.3\,ms). The simulator's default 100\,ms RLC reordering timer also creates artificial 90--200\,ms delay tails.
+\end{abstract}
+
+\begin{IEEEkeywords}
+5G NR, eMBB, URLLC, MAC scheduling, proportional fair, QoS, ns-3, 5G-LENA
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+
+The downlink scheduler decides which user gets each block of radio resources in every slot, and it is where the conflict between eMBB and URLLC is settled. 5G NR is designed to carry both service types on one carrier~\cite{ts38300}: eMBB users need high throughput and tolerate tens of milliseconds of delay, while URLLC users send small packets that must arrive within about 1\,ms with very few losses; the 3GPP target is a 32-byte packet delivered within 1\,ms with a success probability of $1-10^{-5}$~\cite{tr38913}.
+
+Standard schedulers handle this conflict in fixed ways. Round Robin (RR) shares resources equally and ignores both channel quality and delay. Proportional Fair (PF) favors users with a good channel relative to their past throughput, which exploits channel variations while keeping some fairness, but lets URLLC queues grow when the cell is busy. A QoS-aware scheduler weights users by the priority of their traffic class, which protects URLLC by serving it ahead of eMBB in most slots, at a high cost to eMBB.
+
+This paper asks whether a scheduler can switch between these behaviors according to the traffic it sees: behave like PF while URLLC is served in time, and give URLLC priority only when a URLLC queue starts to fall behind. We build on PF because it is the default channel-aware scheduler of 5G-LENA and the usual baseline in the literature; in our runs RR carried more eMBB traffic than PF, a result we discuss in Section~\ref{sec:discussion}. Our contributions are:
+\begin{enumerate}
+\item A measurement of the delay--throughput trade-off of the three standard 5G-LENA schedulers (RR, PF, QoS) under increasing eMBB and URLLC load, in a 10-user and a 20-user cell.
+\item A traffic-adaptive scheduler that extends PF with two triggers, a queue-size trigger and a waiting (no-progress) trigger, implemented as a new scheduler class in 5G-LENA.
+\item An evaluation with paired comparisons over the same random seeds, a sweep of both trigger parameters, a check on five held-out seeds, Poisson URLLC arrivals, and stress tests with higher load and a harder radio channel.
+\item An explanation of the eMBB gain from per-transport-block traces: fewer, larger URLLC transport blocks and therefore fewer HARQ retransmissions.
+\item A finding about the simulator itself: the default RLC reordering timer produces 90--200\,ms delay tails that are not caused by the scheduler.
+\end{enumerate}
+
+Section~\ref{sec:background} reviews the background, Section~\ref{sec:related} discusses related work, Section~\ref{sec:setup} describes the simulation setup, Section~\ref{sec:scheduler} presents the adaptive scheduler, Section~\ref{sec:results} reports the results, and Sections~\ref{sec:discussion} and~\ref{sec:conclusion} discuss limitations and conclude.
+
+% ---------------------------------------------------------------------------
+\section{Background}\label{sec:background}
+
+\subsection{Numerology and Slots}
+In 5G NR the subcarrier spacing is $15\cdot 2^{\mu}$\,kHz, and a slot of 14 OFDM symbols lasts $1/2^{\mu}$\,ms~\cite{ts38211}. We use $\mu=2$ (60\,kHz spacing), so a slot lasts 0.25\,ms and the scheduler makes a decision every 0.25\,ms. Shorter slots lower the minimum delay a packet can see, which matters for URLLC.
+
+\subsection{QoS Flows and 5QI}
+Each traffic flow carries a 5G QoS Identifier (5QI) that sets its resource type, priority and packet delay budget~\cite{ts23501}. We map eMBB to 5QI~80 (non-GBR, low-latency eMBB) and URLLC to 5QI~82 (delay-critical GBR, DGBR); both have a packet delay budget of 10\,ms, and their default priority levels are 68 and 19~\cite{ts23501}. The scheduler can read the resource type of each logical channel and the bytes waiting in its RLC queue; our scheduler uses exactly these two pieces of information.
+
+\subsection{Schedulers in 5G-LENA}
+5G-LENA~\cite{lena} is the NR module of the ns-3 network simulator~\cite{ns3}. Its OFDMA schedulers assign resource block groups (RBGs) one at a time: before each RBG, users are sorted by a metric and the first user that still has data receives it. The three schedulers differ only in this metric.
+
+RR sorts users by how many resources they have received, so resources rotate equally. PF sorts by the ratio of achievable to average throughput,
+\begin{equation}
+M_{\mathrm{PF}}(u) = \frac{r_u(t)^{\alpha}}{\bar{R}_u(t)},
+\end{equation}
+where $r_u(t)$ is the rate user $u$ could get in this slot, $\bar{R}_u(t)$ is its exponentially averaged past throughput and $\alpha$ is the fairness exponent. QoS multiplies the PF metric by a priority weight taken from the 5QI table, and for DGBR flows also by a delay-budget factor,
+\begin{equation}
+M_{\mathrm{QoS}}(u) = (100 - P_u)\cdot M_{\mathrm{PF}}(u)\cdot f_{\mathrm{delay}}(u),
+\end{equation}
+where $P_u$ is the 5QI priority level of the user's flow (19 for URLLC and 68 for eMBB, so the priority weight is 81 against 32) and $f_{\mathrm{delay}}(u) = D/(D - d_u)$, with $D$ the packet delay budget and $d_u$ the head-of-line delay of the queue, both in milliseconds. The delay factor is applied only to DGBR flows (it is 1 for the others), and it is bounded: when $d_u \ge D$, 5G-LENA replaces the denominator by 0.1, so $f_{\mathrm{delay}}$ is at most $10D$ (100 for $D=10$\,ms). When the achievable rate is zero, $M_{\mathrm{PF}}$ and hence the QoS weight are zero (Section~\ref{sec:scheduler}). QoS is therefore a weighted PF, not strict priority: a URLLC user with a poor channel can still be ranked below an eMBB user.
+
+% ---------------------------------------------------------------------------
+\section{Related Work}\label{sec:related}
+
+\emph{Channel- and delay-aware scheduling.} Andrews et al.\ showed that scheduling rules that exploit channel variations can support the QoS of several real-time users sharing one wireless link~\cite{andrews}. Capozzi et al.\ survey downlink schedulers for LTE, including QoS-aware variants of PF that also weigh the queueing delay of each flow~\cite{capozzi}. These metrics act on every user in every slot. Our rule leaves the PF metric unchanged and only changes the order of users when a URLLC queue grows or stalls.
+
+\emph{Priority on a shared channel.} Pocovi et al.\ multiplex URLLC and eMBB on one downlink channel by first allocating resource blocks to URLLC users with pending data and then the remaining ones to eMBB users, with PF inside each group; they further adapt the URLLC block error target to the instantaneous cell load~\cite{pocovi}. In their system-level simulations this lowered the 99.999th-percentile URLLC latency from 1.3 to 1\,ms with less than 10\,\% eMBB throughput loss. Our scheduler keeps the same two-group PF structure but applies URLLC priority only while a trigger is active, and leaves link adaptation unchanged.
+
+\emph{Puncturing and preemption.} Another line of work schedules URLLC on mini-slots that preempt ongoing eMBB transmissions. Pedersen et al.\ puncture eMBB transmissions as soon as URLLC data arrive and add recovery mechanisms for the punctured eMBB data~\cite{pedersen}. Esswie and Pedersen use spatial degrees of freedom to give URLLC an interference-free subspace~\cite{esswie}, and Anand et al.\ derive optimal joint eMBB/URLLC schedulers for linear, convex and threshold models of the eMBB rate loss~\cite{anand}. Li and Zhang learn the bandwidth split and the puncturing positions with deep reinforcement learning~\cite{li}. These schemes require mini-slot scheduling and puncturing; our setup is slot-based and changes only the order in which users are served.
+
+\emph{Slicing and analytical models.} Popovski et al.\ compare orthogonal and non-orthogonal sharing of radio resources among eMBB, mMTC and URLLC from a communication-theoretic point of view, for the uplink~\cite{popovski}. Ivanova et al.\ model session-level admission and MAC-level scheduling jointly with stochastic geometry and queueing theory, and find that URLLC packet delay rises to about 3\,ms at the highest admitted load despite prioritization~\cite{ivanova}.
+
+Compared with these works, our contribution is deliberately simple: a rule with two interpretable thresholds on top of an unmodified PF scheduler, evaluated in an open-source full-stack simulator with paired seeds, held-out seeds and transport-block traces that explain where its gains come from.
+
+\section{System Model and Simulation Setup}\label{sec:setup}
+
+\subsection{Cell and Radio}
+One gNB serves static users placed at a uniformly random distance of 20--100\,m (up to 250\,m in Section~\ref{sec:stress}), on a 20\,MHz carrier at 3.5\,GHz. Table~\ref{tab:params} lists the parameters; all runs use ns-3.48 with 5G-LENA v5.1.
+
+\begin{table}[t]
+\caption{Simulation Parameters}
+\label{tab:params}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{0.30\columnwidth}p{0.62\columnwidth}@{}}
+\toprule
+Parameter & Value \\
+\midrule
+Channel & 3GPP UMi, shadowing off (on in Section~\ref{sec:stress}) \\
+Carrier / bandwidth & 3.5\,GHz (n78) / 20\,MHz, 26 resource blocks in 5G-LENA \\
+Numerology & $\mu=2$, 60\,kHz spacing, 0.25\,ms slot; all slots flexible, 1 DL and 1 UL control symbol, 12 data symbols \\
+gNB transmit power & 43\,dBm; noise figure 5\,dB (gNB and UE) \\
+Antennas & 1$\times$1 (SISO), isotropic; no beamforming gain (single element) \\
+Resource allocation & OFDMA, RBG of 1 resource block \\
+Link adaptation & NR error model (EESM, MCS table 2, up to 256-QAM), wideband CQI, target BLER 10\,\% \\
+HARQ & 16 processes, up to 3 retransmissions, ACK after $N_1=2$ slots \\
+Core network & zero link delay (S1-U and remote host) \\
+RLC & UM, 100\,kB transmit buffer per bearer, reordering timer 5\,ms; delay-budget discarding on (5G-LENA default) \\
+eMBB traffic & UDP constant bit rate, 1500\,B packets, 5QI~80 \\
+URLLC traffic & UDP, 100\,B packets at a fixed interval (Poisson arrivals in Section~\ref{sec:poisson}), 5QI~82 \\
+Run length & 4.0\,s: 0.5\,s warm-up, 3.4\,s measured, 0.1\,s drain \\
+Seeds & 1--5 for all results; 6--10 held out \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The seed changes user positions, line-of-sight state, fading and packet errors. Every scheduler is run with the same five seeds, so schedulers can be compared within a seed.
+
+\subsection{Scenarios}
+Three scenarios vary one load at a time (Table~\ref{tab:scenarios}). Scenario~C has the same cell-level loads as B but twice as many users, each with half the traffic, so it isolates the effect of the number of competing users. As a reference for the load, the cell carries at most about 71\,Mbit/s of eMBB traffic with PF and QoS (Scenario~A; RR reaches 81\,Mbit/s), and we call a total offered load above 71\,Mbit/s an overload. The highest point of Scenarios~B and C (54\,Mbit/s of eMBB and 25.6\,Mbit/s of URLLC, 79.6\,Mbit/s in total) is therefore already an overload, and the 32 and 40\,Mbit/s points of Section~\ref{sec:stress} overload the cell further.
+
+\begin{table}[t]
+\caption{Scenarios (Loads Are Cell Totals)}
+\label{tab:scenarios}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Scenario & Users & eMBB load & URLLC load \\
+ & (eMBB+URLLC) & (Mbit/s) & (Mbit/s) \\
+\midrule
+A: eMBB load & 6+4 & 24--96 & 3.2 \\
+B: URLLC load & 6+4 & 54 & 1.6--25.6 \\
+C: dense cell & 12+8 & 54 & 1.6--25.6 \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+\parbox{0.95\columnwidth}{\scriptsize URLLC loads in B and C: 1.6, 3.2, 6.4, 12.8, 16, 25.6\,Mbit/s; packet interval per user 2 to 0.125\,ms (B) and 4 to 0.25\,ms (C). In A the eMBB load is 24, 42, 60, 78, 96\,Mbit/s and the URLLC interval 1\,ms.}
+\end{table}
+
+\subsection{Performance Metrics}
+Delay is measured per packet from an in-band send timestamp written at the remote host; the core-network links have zero delay, so the measured delay is that of the radio access network. For each run we compute cell-level metrics:
+\begin{itemize}
+\item \emph{eMBB throughput}: the sum over all eMBB users (Mbit/s).
+\item \emph{Worst-user p99 delay}: the 99th-percentile URLLC delay of the worst URLLC user (ms), over delivered packets. We use the worst user because URLLC guarantees apply to every user, not to the average.
+\item \emph{URLLC loss}: packets sent but never received, averaged over URLLC users (\%).
+\item \emph{Reliability}: the share of sent URLLC packets delivered within 2\,ms, for the worst user (\%); lost packets count as failures. We use 2\,ms rather than the 1\,ms of the 3GPP target because with a 0.25\,ms slot no packet arrives in less than about 1.1\,ms, so a 1\,ms bound would not separate the schedulers.
+\item \emph{eMBB fairness}: Jain's index of the eMBB user throughputs and the throughput of the worst eMBB user, to check that the eMBB sum does not hide starved users.
+\end{itemize}
+Across the five seeds we report the median and the min--max range, never the mean alone: a single bad seed can move the mean by an order of magnitude. When we quote a gain of one scheduler over another, we compute it within each seed (a paired comparison) and report the median and range of those five gains. With five seeds, the min--max range contains the true median of the seed distribution with probability $1-2\cdot 2^{-5}\approx 94\,\%$, so it can be read as a distribution-free confidence interval of about 94\,\% for the median.
+
+\subsection{RLC Reordering Timer}\label{sec:rlc}
+The RLC UM receiver of 5G-LENA holds back packets that arrive after a missing one until a reordering timer expires; the default is 100\,ms. With this default, a single packet lost after all HARQ retransmissions delayed every following URLLC packet of that user by up to 100\,ms, and produced 90--200\,ms p99 values in some seeds for RR, PF and the adaptive scheduler (QoS was not affected in the run we checked). Setting the timer to 5\,ms removed these tails (for one affected user, p99 fell from 98.8\,ms to 4.1\,ms) without changing the loss rate. All results in this paper use the 5\,ms timer.
+
+% ---------------------------------------------------------------------------
+\section{Proposed Traffic-Adaptive Scheduler}\label{sec:scheduler}
+
+\subsection{Rule}
+The adaptive scheduler is PF with one change: a URLLC user whose queue is too large or has waited too long is marked urgent, and urgent users are sorted before all others. Among urgent users, and among non-urgent users, the PF metric decides as before.
+
+Once per slot, for every user with data in a delay-critical (DGBR) logical channel, the scheduler reads $q_u$, the bytes waiting in its DGBR RLC queues as reported to the scheduler (PDCP PDUs plus an estimated 2\,B RLC header each; a 100\,B URLLC packet occupies about 132\,B with its UDP, IP and PDCP headers, so $H=1000$\,B corresponds to about eight packets), and updates a waiting counter $w_u$:
+\begin{enumerate}
+\item If the user had no data in the previous scheduling round, or $q_u$ is smaller than in the previous round (the queue was served), $w_u$ restarts at 0; otherwise $w_u$ increases by 1. The counter therefore measures how long the queue has not shrunk: a user that is served, but receives new packets as fast as it is served, also accumulates waiting time.
+\item The user becomes urgent if $q_u \ge H$ (size trigger) or $w_u \ge W$ (waiting trigger; despite its name, it counts slots in which the queue has not shrunk, not the delay of a packet).
+\item An urgent user stays urgent while $q_u \ge L$, and leaves the urgent state when $q_u$ falls below $L$ (hysteresis).
+\end{enumerate}
+In compact form,
+\begin{equation}
+\begin{split}
+\mathrm{urg}_u(t) = {} & [q_u \ge H] \lor [w_u \ge W] \\
+ & \lor \big(\mathrm{urg}_u(t-1) \land [q_u \ge L]\big).
+\end{split}
+\end{equation}
+Setting $W=0$ switches the waiting trigger off (the term $[w_u \ge W]$ is then dropped). We use $H=1000$\,B, $L=500$\,B and $W=3$ slots (0.75\,ms). A user with an empty URLLC queue is never urgent, and eMBB users are never urgent. Algorithm~\ref{alg:adaptive} summarizes one slot of the scheduler.
+
+\begin{algorithm}[t]
+\caption{Traffic-adaptive scheduler, one downlink slot}
+\label{alg:adaptive}
+\small
+\begin{algorithmic}[1]
+\Require thresholds $H$, $L$, $W$; per user: $\mathit{urg}_u$, $w_u$, $q_u^{\mathrm{prev}}$
+\ForAll{active users $u$}
+  \State $q_u \gets$ bytes in the DGBR RLC queues of $u$
+  \If{$q_u = 0$} \Comment{eMBB user or empty URLLC queue}
+    \State $\mathit{urg}_u \gets \mathrm{false}$;\; $w_u \gets 0$;\; $q_u^{\mathrm{prev}} \gets 0$
+    \State \textbf{continue}
+  \EndIf
+  \If{$u$ was not active in the previous slot}
+    \State $w_u \gets 0$;\; $q_u^{\mathrm{prev}} \gets 0$
+  \EndIf
+  \If{$q_u < q_u^{\mathrm{prev}}$} \Comment{queue was served}
+    \State $w_u \gets 0$
+  \Else
+    \State $w_u \gets w_u + 1$
+  \EndIf
+  \State $q_u^{\mathrm{prev}} \gets q_u$
+  \If{$q_u \ge H$ \textbf{or} ($W>0$ \textbf{and} $w_u \ge W$)}
+    \State $\mathit{urg}_u \gets \mathrm{true}$
+  \ElsIf{$q_u < L$}
+    \State $\mathit{urg}_u \gets \mathrm{false}$ \Comment{else keep (hysteresis)}
+  \EndIf
+\EndFor
+\State compute the PF metric $M_{\mathrm{PF}}(u)$ of every active user
+\ForAll{resource block groups}
+  \State sort users: urgent first, then by $M_{\mathrm{PF}}$
+  \State give the group to the first user that still has data
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Why Two Triggers}
+The two triggers catch two different ways a URLLC user falls behind. The size trigger reacts to heavy URLLC traffic: at a 0.125\,ms packet interval, 1000\,B accumulate in about 1\,ms. It does not react to a light flow: at a 2\,ms interval, 1000\,B are about eight packets, or about 15\,ms of traffic, so a slow user at the cell edge can wait for many slots without ever crossing the threshold. In our first version, which had only the size trigger, the worst user in Scenario~C at 3.2\,Mbit/s had a p99 of 12.1\,ms, the same as PF, while QoS reached 3.2\,ms. The waiting trigger closes this gap because it counts slots without progress, not bytes.
+
+\subsection{Design Choices}
+\begin{itemize}
+\item \emph{Queue bytes instead of head-of-line delay.} 5G-LENA reports the head-of-line delay of an RLC queue in whole milliseconds, which is coarser than the 0.25\,ms slot. Queue bytes and the per-slot waiting counter are both exact at slot level.
+\item \emph{Flag updated once per slot.} The urgent flag is computed before the RBG loop, so the sorting function stays a pure comparison and the order of users is consistent within a slot.
+\item \emph{PF inside each group.} Keeping PF among urgent users means that, when several URLLC users are urgent, the one with the better channel is served first, which preserves spectral efficiency.
+\end{itemize}
+
+\subsection{Implementation and Acceptance Test}
+The scheduler is a new class derived from the 5G-LENA OFDMA PF scheduler (\texttt{NrMacScheduler\allowbreak Ofdma\allowbreak Adaptive}); the 5G-LENA PF scheduler itself is not modified. The only change to 5G-LENA is a small fix in its QoS scheduler: a user whose potential throughput is zero (which happened with Poisson arrivals and in the harder channel of Section~\ref{sec:stress}) has a zero QoS weight, and 5G-LENA then stops with an assertion. We give such a user the smallest positive weight instead, which ranks it last. The fix only acts where 5G-LENA would have stopped; we re-ran four earlier QoS runs with it and their output was byte-identical. $H$, $L$ and $W$ are ns-3 attributes and can be set from the command line. As an acceptance test, we disabled both triggers ($H=4\times10^{9}$\,B, $W=0$) and checked that the per-user output file is byte-identical to that of PF for the same seed. This confirms that any difference between the adaptive scheduler and PF comes only from the urgent rule.
+
+% ---------------------------------------------------------------------------
+\section{Results}\label{sec:results}
+
+Up to 25.6\,Mbit/s of URLLC load, the adaptive scheduler has a URLLC delay similar to that of QoS and an eMBB throughput similar to that of PF, and it behaves like PF when there is no URLLC pressure. Its largest eMBB gains over QoS occur at 25.6\,Mbit/s, which is already an overload (Section~\ref{sec:setup}); at 12.8 and 16\,Mbit/s the gain over QoS is 2--7\,\% in Scenario~B and 15--30\,\% in Scenario~C. Section~\ref{sec:stress} shows what happens at higher load and with poor channels. Unless stated otherwise, numbers are the median over seeds 1--5, with the min--max range in parentheses.
+
+\subsection{Scenario A: eMBB Load}
+With URLLC fixed at 3.2\,Mbit/s, all four schedulers keep the worst-user p99 at or below 2.8\,ms up to 96\,Mbit/s of offered eMBB load, except RR, which reaches 6.6\,ms in one seed. eMBB throughput saturates at about 71\,Mbit/s for PF, QoS and the adaptive scheduler, and at 81\,Mbit/s for RR. The adaptive rule fired in at most 0.08\,\% of slots in this scenario, and its eMBB throughput stayed within about 2\,\% of PF in every seed: when URLLC is served in time, the adaptive scheduler is PF.
+
+\subsection{Scenario B: URLLC Load, 10 Users}
+The schedulers separate from 12.8\,Mbit/s of URLLC load on (Fig.~\ref{fig:B}). PF's worst-user p99 grows from 9.3\,ms at 12.8\,Mbit/s to 24.2\,ms at 25.6\,Mbit/s, and RR's from 3.6 to 18.3\,ms. QoS and the adaptive scheduler stay between 3.2 and 3.6\,ms. Table~\ref{tab:stress} gives all metrics at the highest load.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{B_p99.png}\\[2pt]
+\includegraphics[width=\columnwidth]{B_thr.png}
+\caption{Scenario B (10 users, 54\,Mbit/s eMBB): worst-user URLLC p99 delay (top, log scale) and total eMBB throughput (bottom) versus URLLC load. Line = median, band = min--max of seeds 1--5.}
+\label{fig:B}
+\end{figure}
+
+\begin{table*}[t]
+\caption{Results at 25.6\,Mbit/s URLLC Load, Median (Min--Max) Over Seeds 1--5}
+\label{tab:stress}
+\centering
+\footnotesize
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+Scenario & Scheduler & eMBB throughput (Mbit/s) & Worst-user p99 (ms) & URLLC loss (\%) & Reliability $\le$\,2\,ms (\%) \\
+\midrule
+\multirow{4}{*}{B (10 users)} & RR & 48.1 (42.2--51.8) & 18.3 (2.6--21.5) & 4.6 (0.0--11.2) & 63.9 (23.9--94.7) \\
+ & PF & 41.9 (38.6--46.6) & 24.2 (13.1--32.2) & 19.8 (5.2--22.3) & 3.7 (0.5--4.2) \\
+ & QoS & 29.2 (25.9--45.8) & 3.6 (1.3--5.0) & 0.0 (0.0--0.0) & 50.9 (29.4--99.9) \\
+ & Adaptive & \textbf{45.0} (38.7--50.8) & \textbf{3.2} (2.7--3.3) & \textbf{0.0} (0.0--0.0) & \textbf{86.7} (77.5--92.8) \\
+\midrule
+\multirow{4}{*}{C (20 users)} & RR & 43.1 (39.0--43.9) & 20.3 (16.1--22.1) & 11.6 (3.9--14.8) & 19.9 (14.0--31.5) \\
+ & PF & 32.0 (31.4--34.5) & 31.8 (18.6--43.8) & 33.1 (29.2--35.9) & 0.9 (0.4--2.2) \\
+ & QoS & 22.7 (21.3--24.9) & 5.3 (3.3--6.8) & 0.0 (0.0--0.0) & 24.0 (13.0--63.5) \\
+ & Adaptive & \textbf{32.9} (26.3--39.3) & \textbf{4.3} (3.6--4.3) & \textbf{0.0} (0.0--0.0) & \textbf{48.0} (38.3--56.5) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+At 25.6\,Mbit/s, PF loses 19.8\,\% of URLLC packets, while QoS and the adaptive scheduler lose none. The losses are discards: the RLC drops a new packet when the head of its queue has already waited longer than the delay budget of the flow's 5QI. Delay percentiles are computed over delivered packets only, so the p99 values of PF and RR understate the delay their users experience. QoS pays for its protection of URLLC with eMBB throughput: 29.2\,Mbit/s against 41.9\,Mbit/s for PF. The adaptive scheduler delivers 45.0\,Mbit/s, similar to PF (paired median $+8\,\%$, range $-1.5$ to $+16.7\,\%$), with a delay similar to that of QoS.
+
+Table~\ref{tab:paired} quantifies the eMBB difference within each seed. At 12.8 and 16\,Mbit/s the adaptive scheduler is within 1\,\% of PF; at 25.6\,Mbit/s it carries a median of 46\,\% more eMBB traffic than QoS. These paired gains are medians of per-seed ratios, so they differ from the ratio of the medians in Table~\ref{tab:stress} (45.0/29.2 would suggest 54\,\%). At 16 and 25.6\,Mbit/s the gain over QoS is positive in all five seeds in both scenarios; if the two schedulers were equivalent, five positive signs out of five would occur with probability $1/32$. The eMBB sum does not hide starved users: Jain's index of the eMBB throughputs is at least 0.98 in every run at 12.8--25.6\,Mbit/s in Scenarios~B and C, and at 25.6\,Mbit/s in Scenario~B the worst eMBB user receives a median of 6.9\,Mbit/s with the adaptive scheduler, 6.6 with PF and 4.6 with QoS (of 9\,Mbit/s offered).
+
+\begin{table}[t]
+\caption{eMBB Throughput of the Adaptive Scheduler Relative to QoS and PF at URLLC Loads of 12.8--25.6\,Mbit/s, Paired Within Each Seed, Median (Min to Max) Over Seeds 1--5}
+\label{tab:paired}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}clcc@{}}
+\toprule
+Sc. & URLLC & vs QoS (\%) & vs PF (\%) \\
+\midrule
+\multirow{3}{*}{B} & 12.8 & +2.4 (0.0, +26.7) & $-$0.9 ($-$3.9, +0.8) \\
+ & 16 & +6.8 (+0.5, +34.3) & +0.3 ($-$1.6, +4.8) \\
+ & 25.6 & +45.7 (+11.0, +73.8) & +7.8 ($-$1.5, +16.7) \\
+\midrule
+\multirow{3}{*}{C} & 12.8 & +15.4 ($-$0.6, +20.5) & +2.6 (+0.8, +5.2) \\
+ & 16 & +30.2 (+10.6, +33.1) & +7.5 (+3.3, +10.7) \\
+ & 25.6 & +43.9 (+23.7, +57.9) & $-$2.0 ($-$16.9, +13.8) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Scenario C: Dense Cell, 20 Users}
+With twice as many users at the same cell loads, PF's delay problem appears much earlier: its worst-user p99 is already 12.1\,ms at 3.2\,Mbit/s of URLLC load (Fig.~\ref{fig:C}). The adaptive scheduler keeps the worst-user p99 between 2.8 and 4.8\,ms at every load, against 2.8--5.3\,ms for QoS. Its eMBB throughput is within 1\,\% of PF or above it up to 16\,Mbit/s and comparable to PF at 25.6\,Mbit/s, and 15--44\,\% above QoS from 12.8\,Mbit/s on (Table~\ref{tab:paired}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{C_p99.png}\\[2pt]
+\includegraphics[width=\columnwidth]{C_thr.png}
+\caption{Scenario C (20 users, same cell loads as B): worst-user URLLC p99 delay (top, log scale) and total eMBB throughput (bottom). Line = median, band = min--max of seeds 1--5.}
+\label{fig:C}
+\end{figure}
+
+The adaptive scheduler is not better than QoS everywhere. At 6.4--16\,Mbit/s its worst-user p99 is 0.4--1.2\,ms higher than that of QoS (for example 4.8\,ms against 3.6\,ms at 12.8\,Mbit/s), and its reliability within 2\,ms is lower: 41--49\,\% against 52--68\,\% for QoS. The same holds in Scenario~B at 12.8 and 16\,Mbit/s (66\,\% and 63\,\% against 75\,\% and 72\,\%). The adaptive scheduler lets a URLLC queue wait up to 0.75\,ms before it intervenes, and some packets then miss the 2\,ms bound; QoS intervenes earlier and more often.
+
+\subsection{Trigger Parameters}\label{sec:params}
+Both thresholds set a trade-off rather than an optimum (Fig.~\ref{fig:params}).
+
+\emph{Size threshold $H$} (waiting trigger off, at 25.6\,Mbit/s). A small threshold makes the scheduler act like strict priority: with $H\le 500$\,B the eMBB throughput in Scenario~B falls to 24\,Mbit/s, below QoS. As $H$ grows, eMBB throughput rises to about 46\,Mbit/s and the worst-user p99 rises from 3.1\,ms to 5.6\,ms (Scenario~B) and from 3.6\,ms to 9.6\,ms (Scenario~C). $H=1000$\,B was chosen in Scenario~B as the point where eMBB throughput has recovered and p99 is still at its minimum.
+
+\emph{Waiting threshold $W$} ($H=1000$\,B). Without the waiting trigger ($W=0$), the worst-user p99 in Scenario~C at 3.2\,Mbit/s is 12.1\,ms; with $W$ between 1 and 4 slots it is 3.1--3.3\,ms, and with $W=8$ it rises again to 7.8\,ms. At 25.6\,Mbit/s, $W=1$ costs eMBB throughput (26.6\,Mbit/s in Scenario~C, 37.8\,Mbit/s in B) because users are marked urgent too often. $W=3$ is the smallest value that keeps eMBB throughput at its $W=4$ level in both stress points.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{threshold_B.png}\\[4pt]
+\includegraphics[width=0.8\textwidth]{wait_C.png}
+\caption{Trigger parameters. Top: size threshold $H$ in Scenario~B at 25.6\,Mbit/s URLLC load, waiting trigger off. Bottom: waiting threshold $W$ in Scenario~C at 3.2\,Mbit/s, $H=1000$\,B ($W=0$ switches the waiting trigger off; one slot is 0.25\,ms). Each panel pair shows eMBB throughput and worst-user p99; dashed lines are the PF and QoS medians of the same seeds. Note the narrow eMBB axis (52--54\,Mbit/s) in the bottom-left panel; the effect of $W$ on eMBB throughput at 25.6\,Mbit/s, on which the choice $W=3$ rests, is given in the text.}
+\label{fig:params}
+\end{figure*}
+
+\subsection{Held-Out Seeds}
+$H$ and $W$ were chosen on seeds 1--5, so we repeated the comparison of all four schedulers on seeds 6--10, at the loads where they differ (Scenario~B at 12.8--25.6\,Mbit/s, Scenario~C at 3.2--25.6\,Mbit/s; 160 runs). The results reproduce the main findings:
+\begin{itemize}
+\item At 25.6\,Mbit/s in Scenario~B the worst-user p99 is 3.2\,ms for the adaptive scheduler, 2.8\,ms for QoS and 16.3\,ms for PF; the adaptive scheduler delivers a median of 51\,\% (21--70\,\%) more eMBB throughput than QoS and 5\,\% more than PF.
+\item At 25.6\,Mbit/s in Scenario~C the worst-user p99 is 4.3\,ms for the adaptive scheduler, 5.8\,ms for QoS and 31.6\,ms for PF, with 41\,\% more eMBB throughput than QoS and 1\,\% less than PF.
+\item URLLC loss of the adaptive scheduler is 0\,\% at every point; PF loses up to 37.5\,\%.
+\item Reliability within 2\,ms is again lower than that of QoS at intermediate loads, and in Scenario~B at 25.6\,Mbit/s it is 81\,\% against 85\,\% for QoS; the adaptive scheduler is clearly ahead only in Scenario~C at 25.6\,Mbit/s (44\,\% against 18\,\%).
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\subsection{Where the eMBB Gain Comes From}\label{sec:mechanism}
+To see how each scheduler spends the radio resources, we recorded every downlink transport block (TB) received by the users: its size, MCS, number of resource blocks and OFDM symbols, redundancy version and decoding result. We repeated the 25.6\,Mbit/s runs of PF, QoS and the adaptive scheduler with this trace for seeds 1--3; the per-user results were byte-identical to the runs without the trace. Table~\ref{tab:trace} summarizes the result; we count resources in RB-symbols, one resource block (12 subcarriers) in one OFDM symbol.
+
+\begin{table*}[t]
+\caption{Transport-Block Trace at 25.6\,Mbit/s URLLC Load, Median Over Seeds 1--3}
+\label{tab:trace}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+Sc. & Sched. & \multicolumn{4}{c}{URLLC transport blocks} & Slots with & RB-sym. \\
+\cmidrule(lr){3-6}
+ & & per slot & size (B) & MCS & RB-sym. share & HARQ retx & used \\
+\midrule
+\multirow{3}{*}{B} & PF & 2.3 & 438 & 26.5 & 40\,\% & 29\,\% & 82\,\% \\
+ & QoS & 3.1 & 447 & 26.6 & 57\,\% & 28\,\% & 79\,\% \\
+ & Adaptive & 1.2 & 962 & 25.2 & 46\,\% & 15\,\% & 89\,\% \\
+\midrule
+\multirow{3}{*}{C} & PF & 4.9 & 167 & 26.9 & 42\,\% & 42\,\% & 67\,\% \\
+ & QoS & 4.2 & 326 & 26.7 & 62\,\% & 36\,\% & 71\,\% \\
+ & Adaptive & 1.8 & 652 & 25.8 & 50\,\% & 27\,\% & 78\,\% \\
+\bottomrule
+\end{tabular}
+\\[2pt]
+\parbox{0.9\textwidth}{\scriptsize Size and MCS: first transmissions. RB-sym.\ share: URLLC share of all used RB-symbols. RB-sym.\ used: share of the 26 resource blocks $\times$ 12 data symbols of each slot that carry a TB. TBs per slot include HARQ retransmissions, and TB sizes include IP/UDP and PDCP/RLC/MAC headers and padding, so TB bytes per slot exceed the offered 800\,B of URLLC payload per slot.}
+\end{table*}
+
+\emph{Channel quality is not the explanation.} The mean MCS of URLLC transport blocks is 25--27 for all three schedulers, and the per-user mean MCS under QoS is at most about 2.5 steps below that under PF. The adaptive scheduler, which carries the most eMBB traffic, has the lowest per-user values (down to 18 in one seed), because it also serves URLLC users with weaker channels in larger blocks. Our earlier assumption that QoS wastes resources on URLLC users with poor channels is not supported in this setup.
+
+\emph{The adaptive scheduler sends fewer, larger URLLC transport blocks.} Under QoS a URLLC user is served in most slots with whatever is in its queue; under the adaptive scheduler its packets accumulate until a trigger fires. The adaptive scheduler therefore sends about half as many URLLC TBs per slot (1.2 against 3.1 in Scenario~B), each about twice as large (962\,B against 447\,B).
+
+\emph{Fewer transport blocks mean fewer retransmissions, and in 5G-LENA a retransmission usually blocks its slot.} The 5G-LENA scheduler serves HARQ retransmissions first, on the same OFDM symbols as the original transmission, and gives new data only the symbols that remain. Most OFDMA allocations use all 12 data symbols of a slot, so a retransmission usually leaves no symbols for new data: in the traces, the median number of new transport blocks in a slot with a retransmission is zero, and such slots use 25--37\,\% of their RB-symbols on average, while slots without a retransmission use about 98\,\%. The adaptive scheduler has a retransmission in 15\,\% of slots in Scenario~B, against 28--29\,\% for PF and QoS, and it uses 89\,\% of all RB-symbols against 79--82\,\%. The same holds in Scenario~C (27\,\% against 36--42\,\% of slots, 78\,\% against 67--71\,\% of RB-symbols) and, within each seed, in five of the six scenario--seed pairs. The exception is seed~3 of Scenario~B, where QoS had fewer retransmission slots than the adaptive scheduler (7\,\% against 12\,\%) and used more RB-symbols (93\,\% against 89\,\%); this is also the seed in which QoS loses only a few percent of eMBB throughput against PF. Even there, the adaptive scheduler sent about 11\,\% more eMBB TB bytes than QoS, because it gave URLLC a smaller share of the RB-symbols (40\,\% against 48\,\%) for the same URLLC traffic.
+
+\emph{How the freed resources reach eMBB.} QoS gives 57\,\% of the used RB-symbols to URLLC in Scenario~B, the adaptive scheduler 46\,\%, for the same delivered URLLC traffic and no loss in either case. Together with the higher RB-symbol use, the RB-symbols left for eMBB are about 40\,\% more with the adaptive scheduler than with QoS, close to the measured 46\,\% eMBB gain. Against PF, the adaptive scheduler gives URLLC more RB-symbols, because PF discards packets instead of serving them, but recovers them through fewer retransmission slots, which is why their eMBB throughput is similar.
+
+\subsection{Poisson URLLC Arrivals}\label{sec:poisson}
+All results so far use URLLC packets at a fixed interval, while system-level evaluations that follow the 3GPP methodology commonly model URLLC traffic as a Poisson process (e.g.,~\cite{pocovi}). We therefore repeated the comparison with Poisson arrivals: each URLLC source draws exponential inter-packet times with the same mean as the fixed interval, so the offered loads are unchanged. The arrival times use a separate random-number stream, so each seed keeps the user positions, fading and decoding errors of the constant-rate runs and the two can be compared within a seed. We ran all four schedulers at the points where they differ (Scenario~B at 12.8--25.6\,Mbit/s, Scenario~C at 3.2--25.6\,Mbit/s) on seeds 1--5, with $H=1000$\,B and $W=3$ unchanged. With Poisson arrivals switched off, the program reproduces the earlier runs byte for byte. In Scenario~C at 3.2\,Mbit/s the QoS runs need the fix described in Section~\ref{sec:scheduler}. Table~\ref{tab:poisson} summarizes the results.
+
+\begin{table}[t]
+\centering
+\caption{Poisson URLLC Arrivals, Seeds 1--5: Worst-User p99 (Median) and Paired eMBB Gain of the Adaptive Scheduler; Constant-Rate Gain in Parentheses}
+\label{tab:poisson}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+ & URLLC & \multicolumn{3}{c}{p99 [ms]} & \multicolumn{2}{c}{eMBB gain [\%]} \\
+\cmidrule(lr){3-5}\cmidrule(l){6-7}
+ & [Mbit/s] & Adapt. & QoS & PF & vs QoS & vs PF \\
+\midrule
+B & 12.8 & 3.5 & 3.0 & 6.5 & +1 (+2) & 0 ($-1$) \\
+B & 16.0 & 3.5 & 3.3 & 13.4 & +5 (+7) & 0 (0) \\
+B & 25.6 & 3.3 & 4.2 & 22.2 & +30 (+46) & +1 (+8) \\
+\midrule
+C & 3.2 & 3.7 & 3.3 & 14.1 & 0 (0) & 0 (0) \\
+C & 6.4 & 4.4 & 3.9 & 13.9 & 0 (0) & 0 ($-1$) \\
+C & 12.8 & 4.8 & 4.2 & 17.4 & +11 (+15) & +7 (+3) \\
+C & 16.0 & 4.7 & 4.5 & 20.8 & +24 (+30) & +16 (+8) \\
+C & 25.6 & 4.1 & 5.5 & 32.3 & +25 (+44) & $-7$ ($-2$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The main findings hold with Poisson arrivals:
+\begin{itemize}
+\item The worst-user p99 of the adaptive scheduler stays between 3.3 and 4.8\,ms at every point, close to QoS (3.0--5.5\,ms) and far below PF (6.5--32.3\,ms).
+\item The median URLLC loss of the adaptive scheduler is 0\,\% at every point, with a maximum of 0.2\,\% in a single run; PF loses up to 36\,\%.
+\item The adaptive scheduler still carries more eMBB traffic than QoS at high load, but less than with constant-rate traffic: 30\,\% (23--45\,\%) more in Scenario~B and 25\,\% (11--37\,\%) more in Scenario~C at 25.6\,Mbit/s, against 46\,\% and 44\,\%. Against PF the result is mixed: $+16\,\%$ (7--18\,\%) in Scenario~C at 16\,Mbit/s but $-7\,\%$ ($-22$ to $+10\,\%$) at 25.6\,Mbit/s.
+\item Reliability within 2\,ms follows the constant-rate pattern: QoS is ahead at intermediate loads, and the adaptive scheduler is ahead at 25.6\,Mbit/s (75 against 44\,\% in Scenario~B, 53 against 26\,\% in Scenario~C).
+\end{itemize}
+A likely reason for the smaller eMBB gain is that random gaps between arrivals make URLLC queues stall more often, so the waiting trigger fires more often. In seed~1 of Scenario~B at 25.6\,Mbit/s, a URLLC user was urgent in 79\,\% of slots with Poisson arrivals against 61\,\% with constant-rate arrivals; we have not checked this for the other runs.
+
+\subsection{Stress Tests: Higher Load and a Harder Channel}\label{sec:stress}
+The results so far leave two questions open: where the adaptive scheduler stops working, and whether it still works when users have poor channels. In all earlier scenarios the URLLC users are within 100\,m of the gNB and decode at MCS 25--27 (Table~\ref{tab:trace}). We ran two further sets with constant-rate traffic and seeds 1--5 (Table~\ref{tab:stress2}).
+
+\emph{Higher URLLC load.} Scenario~B with URLLC loads of 32 and 40\,Mbit/s, i.e.\ 86 and 94\,Mbit/s offered in total against about 71\,Mbit/s that the cell can carry.
+
+\emph{Harder channel.} The layout of Scenario~B with users placed up to 250\,m from the gNB and 3GPP log-normal shadowing enabled. A pilot run showed that this cell carries roughly half the traffic of the default one, so the eMBB load is reduced to 4\,Mbit/s per user (24\,Mbit/s in the cell), and the URLLC load is 6.4--25.6\,Mbit/s.
+
+\begin{table}[t]
+\centering
+\caption{Stress Tests, Seeds 1--5, Median (Min to Max): Worst-User p99, Worst-User Reliability Within 2\,ms and Paired eMBB Gain of the Adaptive Scheduler}
+\label{tab:stress2}
+\small
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+ & URLLC & \multicolumn{3}{c}{p99 [ms]} & \multicolumn{1}{c}{Rel. [\%]} & \multicolumn{2}{c}{eMBB gain [\%]} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-6}\cmidrule(l){7-8}
+ & [Mbit/s] & Adapt. & QoS & PF & Ad./QoS & vs QoS & vs PF \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Scenario B, higher URLLC load}} \\
+ & 25.6 & 3.2 & 3.6 & 24.2 & 87/51 & +46 & +8 \\
+ & 32.0 & 3.2 & 5.5 & 27.3 & 78/39 & +27 & $-19$ \\
+ & 40.0 & 3.3 & 7.4 & 34.5 & 77/0 & $-5$ & $-48$ \\
+\midrule
+\multicolumn{8}{@{}l}{\emph{Harder channel (250\,m, shadowing)}} \\
+ & 6.4 & 7.8 & 6.3 & 8.1 & 32/34 & 0 & 0 \\
+ & 12.8 & 7.6 & 8.8 & 33.1 & 39/22 & +9 & $-1$ \\
+ & 16.0 & 7.1 & 11.1 & 44.9 & 47/6 & +16 & $-2$ \\
+ & 25.6 & 9.7 & 12.8 & 52.6 & 34/0 & $-27$ & $-54$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{The URLLC side does not break first.} Up to 40\,Mbit/s the adaptive scheduler keeps the worst-user p99 at 3.2--3.3\,ms with no URLLC loss and delivers 77\,\% of the worst user's packets within 2\,ms. QoS also loses almost no URLLC packets, but its p99 grows to 7.4\,ms and its 2\,ms reliability drops to almost zero at 40\,Mbit/s; PF and RR lose 14--48\,\% of URLLC packets at these loads. A likely reason is that QoS is a weighted PF, so eMBB users keep competing with URLLC users as the load grows, while an urgent user of the adaptive scheduler is always served first.
+
+\emph{The eMBB side does.} As the load grows the rule fires in more and more slots and the adaptive scheduler approaches strict priority. Its eMBB advantage over QoS falls from 46\,\% at 25.6\,Mbit/s to 27\,\% at 32\,Mbit/s and disappears at 40\,Mbit/s, where it carries 5\,\% less eMBB traffic than QoS and 48\,\% less than PF.
+
+\emph{In the harder channel} every scheduler is further from the URLLC target: even at 6.4\,Mbit/s the worst-user p99 is 6--9\,ms and only 31--46\,\% of the worst user's packets arrive within 2\,ms. At 12.8 and 16\,Mbit/s the adaptive scheduler has the lowest median p99 (7.6 and 7.1\,ms against 8.8 and 11.1\,ms for QoS, with overlapping ranges), the lowest URLLC loss (0.3--0.4\,\% against 0.9--2.0\,\%) and the highest reliability, while carrying 9--16\,\% more eMBB traffic than QoS and about as much as PF. At 25.6\,Mbit/s the cell is overloaded (about 50\,Mbit/s offered) and the adaptive scheduler protects URLLC at a large cost to eMBB: its eMBB throughput is 27\,\% below that of QoS, and in one seed (seed~5) eMBB traffic is almost completely starved (0.1\,Mbit/s against 7.8\,Mbit/s for QoS). Fairness among eMBB users also drops: the median Jain index is 0.92 for the adaptive scheduler, 0.89 for QoS and 0.98 for PF, and the worst eMBB user receives 0.6\,Mbit/s (0--2.1) against 1.1 for QoS and 2.8 for PF (of 4\,Mbit/s offered). The rule has no limit on how much of the cell urgent users may take; such a limit is the obvious next step for overloaded cells.
+
+\section{Discussion and Limitations}\label{sec:discussion}
+
+\emph{The eMBB gain depends partly on the simulator.} Section~\ref{sec:mechanism} suggests that a large part of the eMBB gain comes from fewer slots lost to HARQ retransmissions, and that this loss is large because 5G-LENA does not place new data next to a retransmission in the same slot. A gNB that multiplexes retransmissions and new data in frequency would lose less in such slots, so the eMBB gain of the adaptive scheduler there would likely be smaller. The URLLC delay and loss results do not depend on this effect. The trace analysis uses seeds 1--3 at one load point only, with one seed as an exception, so it supports this explanation but does not prove it.
+
+\emph{A 2\,ms worst-user p99 is out of reach in this setup.} Even at the lightest load, the worst-user p99 is about 2.3\,ms for every scheduler. A packet needs at least one slot to be scheduled, processing time at both ends and, after a decoding error, a HARQ retransmission several slots later. Our results are therefore relative comparisons between schedulers, not a claim that any of them meets a URLLC target. Mini-slot scheduling, a higher numerology or configured grants would be needed to approach 1\,ms.
+
+\emph{Delay and reliability tell different stories.} The adaptive scheduler is similar to QoS on p99 delay, but at intermediate loads a smaller share of its URLLC packets arrive within 2\,ms. A deployment that values the 2\,ms share above eMBB throughput would set a smaller $W$ or $H$, which the sweeps in Section~\ref{sec:params} show trades eMBB throughput for reliability.
+
+\emph{Why strict priority is expensive here.} Pocovi et al.\ serve URLLC users with pending data before all eMBB users and report less than 10\,\% eMBB throughput loss~\cite{pocovi}. In our setup the closest equivalent, a size threshold of 500\,B or less, reduces eMBB throughput in Scenario~B to 24\,Mbit/s, below QoS (Section~\ref{sec:params}). The two setups differ in many ways, but our traces suggest one specific reason: serving URLLC in every slot produces many small transport blocks, and in 5G-LENA each of their HARQ retransmissions usually blocks a slot for new data (Section~\ref{sec:mechanism}). The cost of strict priority, and hence the benefit of an adaptive rule, may therefore be smaller in systems that multiplex retransmissions with new data.
+
+\emph{Simulator settings shape the results.} The default 100\,ms RLC reordering timer produced delay tails larger than any scheduler effect we measured (Section~\ref{sec:rlc}). RLC reordering is outside the scheduler's control, so results obtained with simulator defaults should be checked for this effect before delay tails are attributed to the scheduler.
+
+\emph{Other limitations.} We simulated one cell and static users, mostly close to the gNB (Section~\ref{sec:stress} gives one harder channel); URLLC traffic was constant-rate or Poisson, and burstier arrivals (for example, several packets at once) and mobility were not tested. Each point uses five seeds. The held-out seeds agree with the main results, but the min--max ranges are wide (for example, QoS eMBB at 25.6\,Mbit/s in Scenario~B ranges from 25.9 to 45.8\,Mbit/s), so small differences in medians are not significant. $H$ and $W$ were tuned on Scenarios~B and C; the held-out seeds test new random realizations of the same scenarios, not new scenarios, although the Poisson and stress tests use the same $H$ and $W$ without retuning. To check how much a better choice could gain, we ran a $4\times4$ grid ($H\in\{750,1000,2000,4000\}$\,B, $W\in\{1,3,6,10\}$) on three loads not used before (URLLC 20\,Mbit/s in Scenarios~B and C and in the harder channel of Section~\ref{sec:stress}) with new seeds 6--8. The best grid point under a 0.1\,\% loss bound and the QoS p99 gained at most 1.5\,\% eMBB throughput over $H=1000$\,B, $W=3$, so the default is close to the best choice at moderate load, and a small model that predicts $(H,W)$ from the load did not improve on it. The picture changes in overload: on seeds 1--3, larger values ($H=4000$\,B, $W=6$--10) raised eMBB throughput by 13\,\% and 30\,\% at URLLC 32 and 40\,Mbit/s in Scenario~B while meeting the same bounds, and in the harder channel at 25.6\,Mbit/s ($H=2000$\,B, $W=10$) by 39\,\% with lower p99 and loss, although no point met the bounds there. RR carries more eMBB traffic than PF in our runs (81 against 71\,Mbit/s at saturation, 48.1 against 41.9\,Mbit/s in Scenario~B at 25.6\,Mbit/s), and at high URLLC load it also has lower URLLC delay and loss than PF; we have not explained this result, and our transport-block traces do not include RR. All runs were made on one machine and have not been reproduced independently.
+
+% ---------------------------------------------------------------------------
+\section{Conclusion and Future Work}\label{sec:conclusion}
+
+A scheduler that is PF by default and gives URLLC priority only when a URLLC queue grows past 1000\,B or stalls for 0.75\,ms obtains a URLLC delay similar to that of a QoS scheduler at an eMBB throughput similar to that of PF. At 25.6\,Mbit/s of URLLC load it kept the worst-user p99 at 3.2\,ms (10 users) and 4.3\,ms (20 users) with no URLLC loss, and carried a paired median of 46\,\% and 44\,\% more eMBB traffic than QoS. When URLLC is served in time, the rule almost never fires (at most 0.08\,\% of slots) and the scheduler behaves like PF. The two triggers are complementary: the size trigger handles heavy URLLC traffic, and the waiting trigger protects light URLLC flows at the cell edge, which a size threshold alone misses. QoS remains better on the share of packets delivered within 2\,ms at intermediate loads. As the cell is overloaded further the rule turns into strict priority: URLLC delay stays low up to 40\,Mbit/s, but the eMBB gain disappears, and with poor channels eMBB traffic can be starved. With Poisson URLLC arrivals the delay and loss results are unchanged, while the eMBB gain over QoS at 25.6\,Mbit/s shrinks to 30\,\% and 25\,\%. Transport-block traces are consistent with the eMBB gain coming largely from serving URLLC in fewer, larger transport blocks, which reduces HARQ retransmissions; how large this gain is depends on how the scheduler handles retransmission slots, which in 5G-LENA rarely carry new data.
+
+Future work: (i) repeat the evaluation with a scheduler that places HARQ retransmissions and new data in the same slot, to separate the gain of the rule from the retransmission handling of 5G-LENA; (ii) test burstier URLLC traffic and moving users, where queues change faster than in our constant-rate and Poisson scenarios; (iii) choose $H$ and $W$ according to the load, which our grid suggests matters mainly in overload, for example online with a bandit or reinforcement-learning agent that observes queue statistics and the delay--throughput outcome, as done for puncturing decisions in~\cite{li}; (iv) limit the share of resources that urgent users may take, so that eMBB traffic is not starved in an overloaded cell; (v) combine the rule with mini-slot scheduling to approach the 1\,ms URLLC target.
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{15}
+\bibitem{ts38300} 3GPP, ``NR; NR and NG-RAN overall description; Stage-2,'' Technical Specification TS 38.300. [Online]. Available: \url{https://www.3gpp.org/dynareport/38300.htm}
+\bibitem{tr38913} 3GPP, ``Study on scenarios and requirements for next generation access technologies,'' Technical Report TR 38.913. [Online]. Available: \url{https://www.3gpp.org/dynareport/38913.htm}
+\bibitem{ts38211} 3GPP, ``NR; Physical channels and modulation,'' Technical Specification TS 38.211. [Online]. Available: \url{https://www.3gpp.org/dynareport/38211.htm}
+\bibitem{ts23501} 3GPP, ``System architecture for the 5G System (5GS); Stage 2,'' Technical Specification TS 23.501, clause 5.7.4. [Online]. Available: \url{https://www.3gpp.org/dynareport/23501.htm}
+\bibitem{lena} N. Patriciello, S. Lag\'en, B. Bojovi\'c, and L. Giupponi, ``An E2E simulator for 5G NR networks,'' \emph{Simulation Modeling Practice and Theory}, vol.~96, Art.~no.~101933, Nov. 2019, doi: 10.1016/j.simpat.2019.101933.
+\bibitem{ns3} ns-3 network simulator, release 3.48, with the 5G-LENA NR module v5.1. [Online]. Available: \url{https://www.nsnam.org} and \url{https://5g-lena.cttc.es}
+\bibitem{andrews} M. Andrews, K. Kumaran, K. Ramanan, A. Stolyar, P. Whiting, and R. Vijayakumar, ``Providing quality of service over a shared wireless link,'' \emph{IEEE Commun. Mag.}, vol.~39, no.~2, pp.~150--154, Feb. 2001, doi: 10.1109/35.900644.
+\bibitem{capozzi} F. Capozzi, G. Piro, L. A. Grieco, G. Boggia, and P. Camarda, ``Downlink packet scheduling in LTE cellular networks: Key design issues and a survey,'' \emph{IEEE Commun. Surveys Tuts.}, vol.~15, no.~2, pp.~678--700, 2nd Quart. 2013, doi: 10.1109/SURV.2012.060912.00100.
+\bibitem{pocovi} G. Pocovi, K. I. Pedersen, and P. Mogensen, ``Multiplexing of latency-critical communication and mobile broadband on a shared channel,'' in \emph{Proc. IEEE Wireless Commun. Netw. Conf. (WCNC)}, Apr. 2018, pp.~1--6, doi: 10.1109/WCNC.2018.8377285.
+\bibitem{pedersen} K. I. Pedersen, G. Pocovi, J. Steiner, and S. R. Khosravirad, ``Punctured scheduling for critical low latency data on a shared channel with mobile broadband,'' in \emph{Proc. IEEE 86th Veh. Technol. Conf. (VTC-Fall)}, Sep. 2017, pp.~1--6, doi: 10.1109/VTCFall.2017.8287951.
+\bibitem{esswie} A. A. Esswie and K. I. Pedersen, ``Opportunistic spatial preemptive scheduling for URLLC and eMBB coexistence in multi-user 5G networks,'' \emph{IEEE Access}, vol.~6, pp.~38451--38463, 2018, doi: 10.1109/ACCESS.2018.2854292.
+\bibitem{anand} A. Anand, G. de Veciana, and S. Shakkottai, ``Joint scheduling of URLLC and eMBB traffic in 5G wireless networks,'' \emph{IEEE/ACM Trans. Netw.}, vol.~28, no.~2, pp.~477--490, Apr. 2020, doi: 10.1109/TNET.2020.2968373.
+\bibitem{li} J. Li and X. Zhang, ``Deep reinforcement learning-based joint scheduling of eMBB and URLLC in 5G networks,'' \emph{IEEE Wireless Commun. Lett.}, vol.~9, no.~9, pp.~1543--1546, Sep. 2020, doi: 10.1109/LWC.2020.2997036.
+\bibitem{popovski} P. Popovski, K. F. Trillingsgaard, O. Simeone, and G. Durisi, ``5G wireless network slicing for eMBB, URLLC, and mMTC: A communication-theoretic view,'' \emph{IEEE Access}, vol.~6, pp.~55765--55779, 2018, doi: 10.1109/ACCESS.2018.2872781.
+\bibitem{ivanova} D. Ivanova, V. Manaeva, E. Markova, and Y. Koucheryavy, ``Joint resource allocation and packet scheduling for eMBB/URLLC coexistence in 5G NR systems,'' \emph{IEEE Access}, vol.~14, pp.~34527--34544, 2026, doi: 10.1109/ACCESS.2026.3666588.
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,5 @@
+tag,urllcLoad,med,min,max,n
+hardChannel,6.4,0.0,-0.5,0.3,5
+hardChannel,12.8,-0.7,-6.3,0.8,5
+hardChannel,16.0,-1.8,-14.9,-0.4,5
+hardChannel,25.6,-53.7,-99.4,-17.2,5

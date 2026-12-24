@@ -1,0 +1,19 @@
+diff --git a/model/nr-mac-scheduler-ue-info-qos.h b/model/nr-mac-scheduler-ue-info-qos.h
+index 1fe0b700..eae80b28 100644
+--- a/model/nr-mac-scheduler-ue-info-qos.h
++++ b/model/nr-mac-scheduler-ue-info-qos.h
+@@ -176,10 +176,12 @@ class NR_EXPORT NrMacSchedulerUeInfoQos : public NrMacSchedulerUeInfo
+                 weight += (100 - LCPtr->m_priority) *
+                           std::pow(uePtr->m_potentialTputDl, uePtr->m_alpha) /
+                           std::max(1E-9, uePtr->m_avgTputDl) * delayBudgetFactor;
+-                NS_ASSERT_MSG(weight > 0, "Weight must be greater than zero");
+             }
+         }
+-        return weight;
++        // EHB415E patch: a UE whose potential throughput is zero (e.g. CQI 0 at the
++        // cell edge) used to stop the simulation here. Give it the smallest positive
++        // weight instead, so it is ranked last; runs with weight > 0 are unchanged.
++        return std::max(weight, 1e-12);
+     }
+ 
+     /**
