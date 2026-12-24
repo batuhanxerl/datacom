@@ -7,7 +7,6 @@ Group project for EHB415E Data Communications, Istanbul Technical University.
 One 5G base station serves two kinds of users on the same spectrum: **eMBB** (high throughput, tolerates delay) and **URLLC** (small packets that must arrive quickly). Proportional Fair (PF) scheduling lets URLLC queues build up; a QoS-aware scheduler protects URLLC but costs a lot of eMBB throughput. We wrote a scheduler that runs PF by default and puts a URLLC user first only when that user falls behind, and compared it with Round Robin (RR), PF and QoS in ns-3 with 5G-LENA.
 
 - Paper: [paper/main.pdf](paper/main.pdf)
-- Slides: [slides/presentation.pdf](slides/presentation.pdf)
 
 ## The rule
 
@@ -59,7 +58,7 @@ Compared seed by seed, Adaptive carries a median of 46 % (B) and 44 % (C) more e
 | `scratch/embb-urllc-kpi/ml/` | side experiment: choosing (H, W) from the traffic context |
 | `patches/` | small fix for the 5G-LENA QoS scheduler |
 | `results/` | summary tables, per-run KPIs and figures |
-| `paper/`, `slides/` | paper source and PDF, presentation |
+| `paper/` | paper source and PDF |
 | `archive/baseline_v1/` | first RR / PF / QoS baseline, used in the progress report |
 
 ### Result folders
